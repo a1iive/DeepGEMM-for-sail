@@ -1,0 +1,140 @@
+diff --git a/csrc/apis/mega_mhc.hpp b/csrc/apis/mega_mhc.hpp
+index b5209c3..ff6a1ec 100644
+--- a/csrc/apis/mega_mhc.hpp
++++ b/csrc/apis/mega_mhc.hpp
+@@ -139,7 +139,7 @@ static void mega_mhc(
+                    "810E Mega-mHC supports BF16 output only");
+     const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, get_num_sms(), tc01,
+         y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
+-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
++        dg_cuda_torch::getCurrentDeviceProperties()->multiProcessorCount);
+     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
+                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
+     mhc::Args args{
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index c55f69d..ee35b05 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -137,7 +137,7 @@ template <class BufferLayout>
+ static void check_mega_moe_buffer(const torch::Tensor& buffer, const BufferLayout& layout) {
+     TORCH_CHECK(buffer.is_cuda() && buffer.scalar_type() == torch::kUInt8 && buffer.dim() == 1 &&
+                 buffer.is_contiguous() && buffer.storage_offset() == 0 &&
+-                buffer.numel() >= layout.get_num_bytes() && buffer.get_device() == at::cuda::current_device(),
++                buffer.numel() >= layout.get_num_bytes() && buffer.get_device() == c10::cuda::current_device(),
+                 "invalid MegaMoE symmetric buffer size, layout or current device");
+ }
+ 
+diff --git a/csrc/jit/device_runtime.hpp b/csrc/jit/device_runtime.hpp
+index 99b973b..b59efb4 100644
+--- a/csrc/jit/device_runtime.hpp
++++ b/csrc/jit/device_runtime.hpp
+@@ -9,13 +9,13 @@
+ #include <hggc_runtime_api.h>
+ #include <torch/version.h>
+ #include <torch/torch.h>
+-#include <ATen/cuda/CUDAContext.h>
++#include "rtp_cuda_torch_bridge.hpp"
+ #include <c10/cuda/CUDAStream.h>
+ 
+ #include "../utils/exception.hpp"
+ #include "../utils/lazy_init.hpp"
+ 
+-#define PYTORCH_SUPPORTS_GET_ACBLASLT_HANDLE (TORCH_VERSION_MAJOR > 2 or (TORCH_VERSION_MAJOR == 2 and TORCH_VERSION_MINOR >= 3))
++#define PYTORCH_SUPPORTS_GET_ACBLASLT_HANDLE 0
+ 
+ namespace deep_gemm {
+ 
+@@ -219,7 +219,7 @@ inline auto device_runtime = LazyInit<DeviceRuntime>([](){ return std::make_shar
+ // object, so `reinterpret_cast` is the only well-formed conversion. Kept here instead of at every
+ // launch site; after cudafy the two types coincide and the cast degenerates to a no-op.
+ inline hggcStream_t current_stream() {
+-    return reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
++    return reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream().stream());
+ }
+ 
+ } // namespace deep_gemm
+diff --git a/csrc/jit_kernels/heuristics/common_preprocess.hpp b/csrc/jit_kernels/heuristics/common_preprocess.hpp
+index 24c2f6a..f275e83 100644
+--- a/csrc/jit_kernels/heuristics/common_preprocess.hpp
++++ b/csrc/jit_kernels/heuristics/common_preprocess.hpp
+@@ -4,7 +4,7 @@
+ #include <utility>
+ #include <vector>
+ #include <torch/torch.h>
+-#include <ATen/cuda/CUDAContext.h>
++#include "rtp_cuda_torch_bridge.hpp"
+ #include "../../utils/math.hpp"
+ #include "common_nvfp4_w4a8_preprocess.hpp"
+ #include "../../utils/utils.hpp"
+@@ -101,7 +101,7 @@ inline PreprocessedWeights preprocess_weights_and_scales(
+         int gate_up_group_size = 1;
+         if (fuse_activation) {
+             TORCH_CHECK(weight.is_cuda(), "INT8 fused weights require a PPU device");
+-            const auto* prop = at::cuda::getDeviceProperties(weight.get_device());
++            const auto* prop = dg_cuda_torch::getDeviceProperties(weight.get_device());
+             TORCH_CHECK(prop->major == 8 && (prop->minor == 0 || prop->minor == 9),
+                         "INT8 fused weights require PPU SM80 or SM89");
+             gate_up_group_size = prop->minor == 0 ? 4 : 1;
+diff --git a/csrc/jit_kernels/impls/mega_mhc.hpp b/csrc/jit_kernels/impls/mega_mhc.hpp
+index 47e06e8..08fa531 100644
+--- a/csrc/jit_kernels/impls/mega_mhc.hpp
++++ b/csrc/jit_kernels/impls/mega_mhc.hpp
+@@ -274,7 +274,7 @@ static std::mutex mega_mhc_submit_mutex;
+ static int* mega_mhc_counters(int64_t count, const torch::TensorOptions& options) {
+     if (!count) return nullptr;
+     static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> counters;
+-    auto& buffers = counters[at::cuda::getCurrentCUDAStream()];
++    auto& buffers = counters[c10::cuda::getCurrentCUDAStream()];
+     if (buffers.empty() || buffers.back().numel() < count) {
+         DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
+                        "Warm up Mega-mHC on the capture stream with sufficient workspace capacity before capture");
+@@ -296,7 +296,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
+         kernel_args.y = reinterpret_cast<__ppu_bfloat16*>(static_cast<uint8_t*>(scratch.data_ptr()) + partial_bytes);
+     MegaMhcRuntime::Args args{plan.config, plan.launch_args, kernel_args};
+     const int num_sms = plan.num_sms;
+-    const auto* prop = at::cuda::getCurrentDeviceProperties();
++    const auto* prop = dg_cuda_torch::getCurrentDeviceProperties();
+     std::array<PreparedMegaMhc, 3> kernels;
+     int num_kernels = 0;
+     if (!args.config.tc01) {
+diff --git a/csrc/jit_kernels/impls/ppuxx_acblaslt.hpp b/csrc/jit_kernels/impls/ppuxx_acblaslt.hpp
+index bb1f6ed..1b3e565 100644
+--- a/csrc/jit_kernels/impls/ppuxx_acblaslt.hpp
++++ b/csrc/jit_kernels/impls/ppuxx_acblaslt.hpp
+@@ -1,8 +1,8 @@
+ #pragma once
+ 
+ #include <acblasLt.h>
+-#include <ATen/cuda/CUDAContext.h>
+-#include <ATen/cuda/CUDADataType.h>
++#include "rtp_cuda_torch_bridge.hpp"
++#include "rtp_cuda_torch_bridge.hpp"
+ 
+ #include "../../jit/device_runtime.hpp"
+ #include "../../utils/exception.hpp"
+@@ -106,9 +106,9 @@ static void acblaslt_gemm(const torch::Tensor& lhs, const torch::Tensor& rhs,
+     const auto trans_b = a_major == MajorType::K ? ACBLAS_OP_N : ACBLAS_OP_T;
+ 
+     // Matrix layouts
+-    const auto hggc_type_a = at::cuda::ScalarTypeToCudaDataType(rhs.scalar_type());
+-    const auto hggc_type_b = at::cuda::ScalarTypeToCudaDataType(lhs.scalar_type());
+-    const auto hggc_type_d = at::cuda::ScalarTypeToCudaDataType(out.scalar_type());
++    const auto hggc_type_a = dg_cuda_torch::scalarType(rhs.scalar_type());
++    const auto hggc_type_b = dg_cuda_torch::scalarType(lhs.scalar_type());
++    const auto hggc_type_d = dg_cuda_torch::scalarType(out.scalar_type());
+     const auto layout_a = b_major == MajorType::K ? get_acblaslt_layout(hggc_type_a, k, n, rhs.stride(0))
+                                                            : get_acblaslt_layout(hggc_type_a, n, k, rhs.stride(1));
+     const auto layout_b = a_major == MajorType::K ? get_acblaslt_layout(hggc_type_b, k, m, lhs.stride(0))
+diff --git a/csrc/jit_kernels/impls/sparse_mqa_logits.hpp b/csrc/jit_kernels/impls/sparse_mqa_logits.hpp
+index dbad8e6..29beabb 100644
+--- a/csrc/jit_kernels/impls/sparse_mqa_logits.hpp
++++ b/csrc/jit_kernels/impls/sparse_mqa_logits.hpp
+@@ -151,7 +151,7 @@ static torch::Tensor& get_sparse_workspace(const torch::TensorOptions& options,
+     constexpr int64_t kNumWorkspaceBytes = sizeof(WorkspaceState) +
+         static_cast<int64_t>(kNumMaxQTokens) * sizeof(QBlockInfo);
+     DG_HOST_ASSERT(num_q_tokens > 0 and num_q_tokens <= kNumMaxQTokens);
+-    const auto stream = at::cuda::getCurrentCUDAStream();
++    const auto stream = c10::cuda::getCurrentCUDAStream();
+     DG_HOST_ASSERT(options.device() == stream.device());
+     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> workspaces;
+     auto& workspace = workspaces[stream];
